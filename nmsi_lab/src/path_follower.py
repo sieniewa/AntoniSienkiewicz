@@ -316,8 +316,7 @@ class PathFollower(Node):
                         point.pose.position.y = y + t * dy
                         point.pose.position.z = (start.pose.position.z
                                                  + t * (end.pose.position.z - start.pose.position.z))
-                        
-                        self.choose_action(point)
+
 
 
                         return point
@@ -332,70 +331,57 @@ class PathFollower(Node):
 
 
     # TODO 1: Zamień obserwację na dyskretny stan; nie używaj brakujących ani niefinitywnych wartości.
-    def discretize_state(self, observation: PoseStamped):
+    def discretize_state(self, observation):
+        if observation is None:
+            return None
         x = observation.pose.position.x
-        y = self.pose.position
-        atan = math.atan2(y, x)
-        print(atan)
-        atan = math.degrees(atan)
-
-        #radian change
-        if atan < 45 and atan > 0:
-            return 1
-        if atan < 90 and atan > 45:
-                    return 2
-        if atan < 135 and atan > 90:
-                    return 3
-        if atan < 180 and atan > 135:
-                    return 4
-        if atan < 225 and atan > 180:
-                    return 5
-        if atan < 270 and atan > 225:
-                    return 6
-        if atan < 315 and atan > 270:
-                    return 7
-        if atan < 360 and atan > 315:
-                    return 8
+        y = observation.pose.position.y
+        if not math.isfinite(x) or not math.isfinite(y):
+            return None
         
-        return None
+        grid_size = 0.5
+        discrete_x = int(x / grid_size)
+        discrete_y = int(y / grid_size)
+        return (discrete_x, discrete_y)
 
     # TODO 2: Wybierz akcję epsilon-zachłannie; poza uczeniem wybieraj najlepszą akcję.
-    def choose_action(self, state) -> int:
-        action = self.discretize_state(state)
-        self.execute_action(action)
+    def choose_action(self, state):
+        if state not in self.q_table:
+            self.q_table[state] = [0.0] * self.action_count
+        
+        if self.training and self.random.random() < self.epsilon:
+            return self.random.randint(0, self.action_count - 1)
+        else:
+            max_q = max(self.q_table[state])
+            best_actions = [i for i, q in enumerate(self.q_table[state]) if q == max_q]
+            return self.random.choice(best_actions)
+        
         
         
 
     # TODO 3: Sprawdź numer akcji, zamień go na prędkości i opublikuj na /cmd_vel.
     def execute_action(self, action: int) -> None:
-        twist = Twist()
-        if action == 1:
-            twist.linear.x = 0.5
-            twist.angular.z = 0.5
-        elif action == 2:
-            twist.linear.x = 0.5
-            twist.angular.z = 0.25
-        elif action == 3:
-            twist.linear.x = 0.5
-            twist.angular.z = 0.0
-        elif action == 4:
-            twist.linear.x = 0.5
-            twist.angular.z = -0.25
-        elif action == 5:
-            twist.linear.x = 0.5
-            twist.angular.z = -0.5
-        elif action == 6:
-            twist.linear.x = 0.5
-            twist.angular.z = -0.75
-        elif action == 7:
-            twist.linear.x = 0.5
-            twist.angular.z = -1.0
-        elif action == 8:
-            twist.linear.x = 0.5
-            twist.angular.z = -1.25
-        else:
+        if action < 0 or action >= self.action_count:
             self.get_logger().error(f'Invalid action: {action}')
             return
+        twist = Twist()
+        if action == 0:
+            twist.linear.x = 0.2
+            twist.angular.z = 0.0
+        elif action == 1:
+            twist.linear.x = 0.2
+            twist.angular.z = 0.5
+        elif action == 2:
+            twist.linear.x = 0.2
+            twist.angular.z = -0.5
+        elif action == 3:
+            twist.linear.x = 0.1
+            twist.angular.z = 0.5
+        elif action == 4:
+            twist.linear.x = 0.1
+            twist.angular.z = -0.5
+
+        
         self.publisher.publish(twist)
 
     # TODO 4: Zaktualizuj Q-tablicę, uwzględniając stan terminalny.
@@ -460,6 +446,7 @@ class PathFollower(Node):
         if state is None:
             self.finish_episode('invalid state')
             return
+       
         action = self.choose_action(state)
         if action is None:
             self.finish_episode('no action chosen')
