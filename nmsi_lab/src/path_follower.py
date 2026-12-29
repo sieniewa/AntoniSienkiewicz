@@ -49,13 +49,24 @@ class PathFollower(Node):
         self.head_radius = 0.4
 
 
-
-        # TODO: dobierz liczbę akcji i utrzymaj zgodność tablicy Q oraz formatu pliku.
-        self.action_count = 5
+        # Akcje: (predkosc liniowa [m/s], predkosc katowa [rad/s]).
+        self.actions = [
+            (0.20,  0.0),  # 0: prosto
+            (0.20,  0.4),  # 1: lekko w lewo
+            (0.20, -0.4),  # 2: lekko w prawo
+            (0.10,  0.8),  # 3: mocno w lewo
+            (0.10, -0.8),  # 4: mocno w prawo
+            (0.00,  1.0),  # 5: obrot w miejscu w lewo
+            (0.00, -1.0),  # 6: obrot w miejscu w prawo
+        ]
+        self.action_count = len(self.actions)
+        self.alpha = 0.1
+        self.gamma = 0.98
+        self.goal_tolerance = 0.1
+        self.max_episode_steps = 3000
         self.q_table: dict[tuple[int, ...], list[float]] = {}
         self.random = random.Random(random_seed)
         self.load_q_table(self.q_file)
-
 
 
         self.path: Path | None = None
@@ -70,6 +81,7 @@ class PathFollower(Node):
         self.training_goal = PoseStamped()
         self.previous_state: tuple[int, ...] | None = None
         self.previous_action = 0
+        self.previous_angle = 0.0
         self.episode_steps = 0
         self.failed_plans = 0
         self.pose_id = 1
@@ -318,156 +330,169 @@ class PathFollower(Node):
                                                  + t * (end.pose.position.z - start.pose.position.z))
 
 
-
                         return point
             end = start
         self.get_logger().warning('Cannot find head point: path does not intersect the lookahead circle')
         return None
 
 
-
-
-
-
-
-    # TODO 1: Zamień obserwację na dyskretny stan; nie używaj brakujących ani niefinitywnych wartości.
+    # 1. Stan: kat do punktu trasy podzielony na 7 przedzialow.
     def discretize_state(self, observation):
         if observation is None:
             return None
+
         x = observation.pose.position.x
         y = observation.pose.position.y
         if not math.isfinite(x) or not math.isfinite(y):
             return None
-        
-        grid_size = 0.5
-        discrete_x = int(x / grid_size)
-        discrete_y = int(y / grid_size)
-        return (discrete_x, discrete_y)
 
-    # TODO 2: Wybierz akcję epsilon-zachłannie; poza uczeniem wybieraj najlepszą akcję.
+        angle = math.degrees(math.atan2(y, x))
+        for i, limit in enumerate((-100, -45, -15, 15, 45, 100)):
+            if angle < limit:
+                return (i,)
+        return (6,)
+
+    # 2. Wybor akcji: epsilon-greedy podczas uczenia.
     def choose_action(self, state):
-        if state not in self.q_table:
-            self.q_table[state] = [0.0] * self.action_count
-        
         if self.training and self.random.random() < self.epsilon:
-            return self.random.randint(0, self.action_count - 1)
-        else:
-            max_q = max(self.q_table[state])
-            best_actions = [i for i, q in enumerate(self.q_table[state]) if q == max_q]
-            return self.random.choice(best_actions)
-        
-        
-        
+            return self.random.randrange(self.action_count)
 
-    # TODO 3: Sprawdź numer akcji, zamień go na prędkości i opublikuj na /cmd_vel.
-    def execute_action(self, action: int) -> None:
-        if action < 0 or action >= self.action_count:
+        values = self.q_table.get(state, [0.0] * self.action_count)
+        best = max(values)
+        # Losowanie przy remisie, aby nie faworyzowac pierwszej akcji.
+        return self.random.choice([i for i, q in enumerate(values) if q == best])
+
+    # 3. Wykonanie akcji przez publikacje predkosci.
+    def execute_action(self, action):
+        if not isinstance(action, int) or not 0 <= action < self.action_count:
             self.get_logger().error(f'Invalid action: {action}')
+            self.stop_moving()
             return
-        twist = Twist()
-        if action == 0:
-            twist.linear.x = 0.2
-            twist.angular.z = 0.0
-        elif action == 1:
-            twist.linear.x = 0.2
-            twist.angular.z = 0.5
-        elif action == 2:
-            twist.linear.x = 0.2
-            twist.angular.z = -0.5
-        elif action == 3:
-            twist.linear.x = 0.1
-            twist.angular.z = 0.5
-        elif action == 4:
-            twist.linear.x = 0.1
-            twist.angular.z = -0.5
 
-        
+        twist = Twist()
+        twist.linear.x, twist.angular.z = self.actions[action]
         self.publisher.publish(twist)
 
-    # TODO 4: Zaktualizuj Q-tablicę, uwzględniając stan terminalny.
-    def update_q_table(self, state, action: int, reward: float, next_state, terminal):
-        if state not in self.q_table:
-            self.q_table[state] = [0.0] * self.action_count
-        if next_state not in self.q_table:
-            self.q_table[next_state] = [0.0] * self.action_count
-        alpha = 0.1
-        gamma = 0.9
-        if terminal:
-            self.q_table[state][action] += alpha * (reward - self.q_table[state][action])
-        else:
-            max_next_q = max(self.q_table[next_state])
-            self.q_table[state][action] += alpha * (reward + gamma * max_next_q - self.q_table[state][action])
-         
+    # 4. Aktualizacja Q(s, a) po poznaniu skutku poprzedniej akcji.
+    def update_q_table(self, state, action, reward, next_state, terminal):
+        if not isinstance(action, int) or not 0 <= action < self.action_count:
+            return
+        if state is None or not math.isfinite(reward):
+            return
+        if not terminal and next_state is None:
+            return
 
-    # TODO 5 i 6: Zapisz i wczytaj Q-tablicę w tym samym formacie.
-    # Brak lub pusty plik oznacza pustą tablicę; niepoprawne wiersze odrzucaj w całości.
-    def save_q_table(self, filename: str):
-        try:
-            with open(filename, 'w') as f:
-                for state, q_values in self.q_table.items():
-                    state_str = ','.join(map(str, state))
-                    q_values_str = ','.join(map(str, q_values))
-                    f.write(f'{state_str}:{q_values_str}\n')
-        except OSError as e:
-            raise RuntimeError(f'Failed to save Q-table to {filename}: {e}')
+        values = self.q_table.setdefault(state, [0.0] * self.action_count)
+        target = reward
+        if not terminal:
+            next_values = self.q_table.setdefault(next_state, [0.0] * self.action_count)
+            target += self.gamma * max(next_values)
 
-    def load_q_table(self, filename: str):
+        values[action] += self.alpha * (target - values[action])
+
+    # 5. Format wiersza: stan:Q0,Q1,...,Q6
+    def save_q_table(self, filename):
+        with open(filename, 'w') as f:
+            for state, values in sorted(self.q_table.items()):
+                f.write(f"{state[0]}:{','.join(map(str, values))}\n")
+
+    # 6. Wczytanie Q-tablicy; niepoprawne wiersze pomijamy w calosci.
+    def load_q_table(self, filename):
+        self.q_table.clear()
         try:
-            with open(filename, 'r') as f:
+            with open(filename, 'r', encoding='utf-8', errors='replace') as f:
                 for line in f:
-                    line = line.strip()
-                    if not line:
+                    if not line.strip():
                         continue
+
                     try:
-                        state_str, q_values_str = line.split(':')
-                        state = tuple(map(int, state_str.split(',')))
-                        q_values = list(map(float, q_values_str.split(',')))
-                        if len(q_values) != self.action_count:
-                            self.get_logger().warning(f'Invalid Q-values length for state {state}, skipping')
-                            continue
-                        self.q_table[state] = q_values
+                        state_text, values_text = line.strip().split(':')
+                        state = (int(state_text),)
+                        values = [float(v) for v in values_text.split(',')]
+
+                        if not 0 <= state[0] < 7:
+                            raise ValueError('invalid state')
+                        if len(values) != self.action_count:
+                            raise ValueError('invalid action count')
+                        if not all(math.isfinite(v) for v in values):
+                            raise ValueError('invalid Q value')
                     except ValueError:
-                        self.get_logger().warning(f'Invalid line in Q-table file: {line}, skipping')
+                        self.get_logger().warning('Invalid Q-table row, skipping')
+                        continue
+
+                    self.q_table[state] = values
         except FileNotFoundError:
-            self.get_logger().info(f'Q-table file {filename} not found, starting with empty Q-table')
+            self.get_logger().info('No Q-table file; starting with empty table')
+        except OSError as exc:
+            self.q_table.clear()
+            self.get_logger().warning(f'Cannot read Q-table: {exc}')
 
-    # TODO 7: Jeden krok uczenia. Obsłuż brak punktu trasy i wyjątki TF przed wyborem akcji.
-    # Zakończ epizod za pomocą finish_episode("powód"); nie twórz pętli kroków.
+    # 7. Jeden krok uczenia, wykonywany przez timer co 100 ms.
     def learning_loop(self):
-        try:
-            head_point = self.find_head_point()
-        except TransformException as exc:
-            self.get_logger().warning(f'Cannot find head point: {exc}', throttle_duration_sec=5.0)
+        if self.path is None or not self.path.poses or self.collided is None:
+            self.stop_moving()
+            self.previous_state = None
             return
-        if head_point is None:
-            self.finish_episode('no head point')
-            return
-        state = self.discretize_state(head_point)
-        if state is None:
-            self.finish_episode('invalid state')
-            return
-       
-        action = self.choose_action(state)
-        if action is None:
-            self.finish_episode('no action chosen')
-            return
-        reward = -1.0 if self.collided else 0.1
-        next_state = self.discretize_state(head_point)
-        if next_state is None:
-            self.finish_episode('invalid next state')
-            return
-        
-        terminal = self.collided or (self.path is not None and self.distance(head_point) < 0.1)
-        self.update_q_table(state, action, reward, next_state, terminal)
-        if terminal:
-            reason = 'collision' if self.collided else 'goal reached'
+
+        # Kolizja ma pierwszenstwo, nawet jesli TF nie dziala.
+        reason = None
+        state = None
+        if self.collided:
+            reason, reward = 'collision', -20.0
+        else:
+            try:
+                goal = self.global_to_local(self.path.poses[-1])
+                head = self.find_head_point()
+            except TransformException:
+                # Nie uczymy sie na podstawie brakujacych pomiarow.
+                self.finish_episode('TF error')
+                return
+
+            goal_distance = self.distance(goal)
+            if not math.isfinite(goal_distance):
+                self.finish_episode('invalid observation')
+                return
+
+            if goal_distance < self.goal_tolerance:
+                reason, reward = 'goal reached', 20.0
+            elif head is None:
+                reason, reward = 'off path', -10.0
+            else:
+                state = self.discretize_state(head)
+                if state is None:
+                    self.finish_episode('invalid observation')
+                    return
+
+                angle = math.atan2(head.pose.position.y, head.pose.position.x)
+                if self.episode_steps >= self.max_episode_steps:
+                    reason, reward = 'step limit', -10.0
+
+        # Koniec epizodu: nagradzamy POPRZEDNIA akcje, bez kolejnej decyzji.
+        if reason is not None:
+            if self.training and self.previous_state is not None:
+                self.update_q_table(self.previous_state, self.previous_action,
+                                    reward, None, True)
             self.finish_episode(reason)
+            return
 
+        # Zwykly krok: nagroda za ruch w strone punktu i poprawe kata.
+        # Pierwszy krok nie ma poprzedniej akcji, wiec pomijamy aktualizacje.
+        if self.training and self.previous_state is not None:
+            speed = self.actions[self.previous_action][0]
+            reward = -0.02
+            reward += 0.15 * (speed / 0.20) * math.cos(self.previous_angle)
+            reward += 0.4 * (abs(self.previous_angle) - abs(angle))
 
+            self.update_q_table(self.previous_state, self.previous_action,
+                                reward, state, False)
 
-
-
-
+        # Wybieramy akcje dopiero po ocenie poprzedniej.
+        action = self.choose_action(state)
+        self.execute_action(action)
+        self.previous_state = state
+        self.previous_action = action
+        self.previous_angle = angle
+        self.episode_steps += 1
 
     def finish_episode(self, reason: str) -> None:
         self.get_logger().info(
